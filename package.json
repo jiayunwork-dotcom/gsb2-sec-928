@@ -1,0 +1,19 @@
+{
+  "name": "apiary-rounds",
+  "version": "1.2.0",
+  "private": true,
+  "description": "养蜂场日常巡检看板：今日巡检、蜂箱详情和采蜜记录",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "walk": "NODE_V8_COVERAGE=logs/v8 node scripts/walk.mjs",
+    "coverage": "node scripts/coverage.mjs",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@jridgewell/trace-mapping": "^0.3.25",
+    "vite": "^8.4.2"
+  }
+}
