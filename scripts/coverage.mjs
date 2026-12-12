@@ -1,9 +1,9 @@
 // 把演练留下的 V8 覆盖率转储按源文件归并，看每个 src 文件里哪些函数演练时没跑到。
-// 用法：npm run coverage [-- <转储目录>] [--maps <映射所在目录>]
-// 转储目录默认 logs/v8，映射目录默认 dist/assets，映射文件名是脚本名加 .map。
+// 用法：npm run coverage [-- <转储目录>] [--snapshot <演练快照目录>]
+// 转储目录默认 logs/v8；快照目录默认 logs/walk（npm run walk 时存下的脚本和映射），
+// 因为对照的是演练时的快照，之后改源码、重新构建都不会让结果漂移。
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping'
 
 const ASSET = /\/assets\/([^/]+\.js)$/
@@ -31,6 +31,14 @@ export function cleanSource(source) {
   return source.replace(/^(\.\.\/)+/, '')
 }
 
+/** 具名函数声明/表达式里函数名标识符的偏移；箭头函数等匿名写法返回 -1。 */
+export function declaredNameAt(text, offset) {
+  const head = /^(?:async\s+)?function\s*\*?\s*/.exec(text.slice(offset, offset + 64))
+  if (!head) return -1
+  const at = offset + head[0].length
+  return /[A-Za-z_$]/.test(text[at] || '') ? at : -1
+}
+
 /** 把一个脚本在 V8 转储里的函数逐个对回源文件。返回 { mapped, unmapped }。 */
 export function mapScript(script, text, map) {
   const starts = lineStarts(text)
@@ -40,12 +48,19 @@ export function mapScript(script, text, map) {
     const first = fn.ranges[0]
     if (fn.functionName === '' && first.startOffset === 0) continue
     const pos = originalPositionFor(map, lineColOf(starts, first.startOffset))
-    const entry = { key: `${first.startOffset}:${first.endOffset}`, ran: first.count > 0 }
     if (!pos.source) {
       unmapped += 1
       continue
     }
-    mapped.push({ ...entry, src: cleanSource(pos.source), line: pos.line, name: pos.name || '' })
+    // 函数名在映射里挂在标识符上，函数起始位置（function 关键字）拿不到名字；
+    // 匿名写法（箭头、回调）保持匿名，不把参数名错当成函数名。
+    let name = ''
+    const nameAt = declaredNameAt(text, first.startOffset)
+    if (nameAt >= 0) {
+      const named = originalPositionFor(map, lineColOf(starts, nameAt))
+      if (named.source === pos.source && named.name) name = named.name
+    }
+    mapped.push({ key: `${first.startOffset}:${first.endOffset}`, ran: first.count > 0, src: cleanSource(pos.source), line: pos.line, name })
   }
   return { mapped, unmapped }
 }
@@ -64,7 +79,7 @@ export function loadDumps(dir) {
 }
 
 /** 汇总所有转储：同一个脚本的同一个函数，任何一次跑到过就算跑到过。 */
-export function summarize(dumps, mapsDir) {
+export function summarize(dumps, snapshotDir) {
   const scripts = new Map()
   for (const result of dumps) {
     for (const script of result) {
@@ -82,27 +97,30 @@ export function summarize(dumps, mapsDir) {
   }
   const bySource = new Map()
   const lost = []
+  let skipped = 0
   for (const [name, entry] of scripts) {
-    const mapFile = path.join(mapsDir, name + '.map')
+    const scriptFile = path.join(snapshotDir, 'assets', name)
+    const mapFile = path.join(snapshotDir, 'maps', name + '.map')
     const total = [...entry.funcs.values()].filter((f) => !(f.functionName === '' && f.ranges[0].startOffset === 0))
-    if (!existsSync(mapFile) || !existsSync(fileURLToPath(entry.url))) {
+    if (!existsSync(scriptFile) || !existsSync(mapFile)) {
       lost.push({ name, total: total.length, ran: total.filter((f) => f.ranges[0].count > 0).length })
       continue
     }
-    const text = readFileSync(fileURLToPath(entry.url), 'utf8')
+    const text = readFileSync(scriptFile, 'utf8')
     const { mapped, unmapped } = mapScript({ functions: [...entry.funcs.values()] }, text, new TraceMap(JSON.parse(readFileSync(mapFile, 'utf8'))))
+    // 对不回任何源文件的是打包器和 Vite 注入的辅助代码，不算进覆盖率。
+    skipped += unmapped
     for (const item of mapped) {
       if (!item.src.startsWith('src/')) continue
       const list = bySource.get(item.src) || []
       list.push(item)
       bySource.set(item.src, list)
     }
-    if (unmapped) lost.push({ name, total: unmapped, ran: 0, partial: true })
   }
-  return { bySource, lost }
+  return { bySource, lost, skipped }
 }
 
-export function render({ bySource, lost }, bad) {
+export function render({ bySource, lost, skipped = 0 }, bad) {
   const lines = []
   let total = 0
   let ran = 0
@@ -114,22 +132,26 @@ export function render({ bySource, lost }, bad) {
     lines.push(`${src}  ${items.length} 个函数，${items.length - notRun.length} 个跑到过`)
     for (const i of notRun.sort((a, b) => a.line - b.line)) lines.push(`  没跑到：${i.name || '(匿名)'} ${src}:${i.line}`)
   }
-  for (const l of lost) lines.push(`(未归并) assets/${l.name}  ${l.total} 个函数，找不到可用的映射`)
+  for (const l of lost) lines.push(`(未归并) assets/${l.name}  ${l.total} 个函数，演练快照里找不到脚本或映射`)
   for (const name of bad) lines.push(`(无法读取) 转储文件 ${name}`)
-  lines.push(`共 ${total} 个函数，跑到 ${ran} 个，没跑到 ${total - ran} 个；未归并的脚本 ${lost.length} 个`)
+  lines.push(`共 ${total} 个函数，跑到 ${ran} 个，没跑到 ${total - ran} 个；未归并的脚本 ${lost.length} 个；跳过的注入函数 ${skipped} 个`)
   return lines
 }
 
 function main(argv) {
-  const mapsAt = argv.indexOf('--maps')
-  const mapsDir = path.resolve(mapsAt >= 0 ? argv[mapsAt + 1] : 'dist/assets')
-  const dumpDir = path.resolve(argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--maps') || 'logs/v8')
+  const snapAt = argv.indexOf('--snapshot')
+  const snapshotDir = path.resolve(snapAt >= 0 ? argv[snapAt + 1] : 'logs/walk')
+  const dumpDir = path.resolve(argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--snapshot') || 'logs/v8')
   if (!existsSync(dumpDir)) {
     console.error('coverage: 找不到转储目录，先跑 npm run walk')
     return 2
   }
+  if (!existsSync(snapshotDir)) {
+    console.error('coverage: 找不到演练快照，先跑 npm run walk')
+    return 2
+  }
   const { dumps, bad } = loadDumps(dumpDir)
-  const summary = summarize(dumps, mapsDir)
+  const summary = summarize(dumps, snapshotDir)
   console.log(render(summary, bad).join('\n'))
   return summary.lost.length || bad.length ? 1 : 0
 }
